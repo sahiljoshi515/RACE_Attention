@@ -29,7 +29,7 @@ With the bucket probabilities pQ_i, pK_j ∈ R^S of `race_common.soft_hash_probs
   Measured on an L4 against an fp64 reference: forward and gradient errors are about one bf16 rounding (max error / max reference entry up to 4.5e-3 for the gradients and 2.5e-3 for the output, against 2⁻⁸ = 3.9e-3 for one bf16 rounding).
 - Bitwise deterministic: no atomics, one writer per output row and a fixed order for every sum.
 - Needs sm_80 or newer and nvcc; the first call compiles for the running GPU (about 40 s) and torch caches the build.
-- Shared memory per block limits some shapes: on GPUs with 99 KiB per block (L4, L40S, A10G) see below; an A100 (163 KiB) runs every shape except (D, Kbits, L) = (128, 5, 4), and an H100 (227 KiB) runs all of them.
+- Shared memory per block limits some shapes: on GPUs with 99 KiB per block (L4, L40S, A10G) see below; by shared-memory size an A100 (163 KiB) has room for every shape except (D, Kbits, L) = (128, 5, 4), and an H100 (227 KiB) has room for all of them (computed from the sizes, not measured).
   The backward has been run on an L4 only; the forward has also run on an A10G, an L40S, an A100 and an H100 in the source repository.
   Backward dynamic shared memory in KiB (query walk / key walk), by (D, Kbits) for L = 1..4:
 
