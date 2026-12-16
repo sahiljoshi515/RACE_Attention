@@ -1,5 +1,7 @@
 # Backward pass of causal RACE Attention
 
+File references in this document (`kernels/...`, `tests/...`, `reference.py`, `src/...`) are to the source repository named in `README.md`, not to this one.
+
 This document derives the vector-Jacobian product (VJP) that `kernels/race_causal_bwd.cu` implements, in the same decomposition the kernels use.
 It is the exact gradient of the forward in this directory: paper Algorithm 1 made causal, with one global normalization per query and no eps.
 Every formula below is checked numerically in fp64 by `tests/test_backward_reference.py` (section 10).

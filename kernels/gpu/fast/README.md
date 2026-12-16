@@ -18,7 +18,9 @@ With the bucket probabilities pQ_i, pK_j ∈ R^S of `race_common.soft_hash_probs
 
 - A_i = ∑_{j≤i} pK_j and B_i = ∑_{j≤i} pK_j ⊗ v_j (prefix sums over all S = L·2^Kbits buckets).
 - O_i = (pQ_i · B_i) / (pQ_i · A_i): one denominator over all buckets of all tables, and no eps.
-- `RaceCausalFn` computes O_i = ∑_s pQ_i[s] · B_i[s] / (A_i[s] + eps) instead, a different function: a checkpoint trained with one does not run with the other, so the released checkpoints need the existing path.
+- `RaceCausalFn` computes O_i = ∑_s pQ_i[s] · B_i[s] / (A_i[s] + eps) instead, a different function.
+  Each table's probabilities sum to 1, so that output is about L times the global one, and `race_causal_global` multiplies the output by L by default (`scale`, `GPTConfig.race_global_scale`; V is scaled in fp32 before its bf16 cast, since the output is linear in V).
+  With the factor, a d12 nanochat run tracks the per-bucket path's val loss, and the released d24 checkpoints run on this backend at +0.2% val loss (both measured on an H200); `scale=1` gives the unscaled formula.
 - The backward is the exact gradient of the formula above (`BACKWARD_DERIVATION.md`); W (the planes) and the temperature get no gradient, as in the existing path.
 - Hashing happens inside the kernels from bf16 Q and K; the [N, T, S] probabilities are never written to memory.
 
@@ -27,7 +29,11 @@ With the bucket probabilities pQ_i, pK_j ∈ R^S of `race_common.soft_hash_probs
 - Head dim D ∈ {64, 128}, Kbits (P) ≤ 5, L ≤ 4; `race_causal_fast.check_supported` raises a ValueError for anything else.
 - Q, K, V, dO are read as bf16 and O, dQ, dK, dV are written as bf16; all sums are fp32.
   Measured on an L4 against an fp64 reference: forward and gradient errors are about one bf16 rounding (max error / max reference entry up to 4.5e-3 for the gradients and 2.5e-3 for the output, against 2⁻⁸ = 3.9e-3 for one bf16 rounding).
+- With the L scale and L = 3, bf16(3 · V) is one more rounding, so the output against an exact fp64 computation is up to 5.2e-3 at the nanochat shape (2.2e-3 unscaled).
 - Bitwise deterministic: no atomics, one writer per output row and a fixed order for every sum.
+- Calls where no input requires grad (or under `no_grad` / `inference_mode`, as in `GPT.generate`) run the forward alone, on tensor cores (`race_causal_fwd_tc.cu`) when the shape fits, and do not need the backward to fit.
+  Calls that need gradients run the fp32 CUDA-core forward and save its state for the backward.
+- The kernels are registered as `torch.library` custom ops (`race_fast::forward`, `race_fast::forward_train`, `race_fast::backward`) with an autograd formula and fake implementations, so `torch.compile` traces them without a graph break; the shared-memory checks run once per shape and GPU.
 - Needs sm_80 or newer and nvcc; the first call compiles for the running GPU (about 40 s) and torch caches the build.
 - Shared memory per block limits some shapes: on GPUs with 99 KiB per block (L4, L40S, A10G) see below; by shared-memory size an A100 (163 KiB) has room for every shape except (D, Kbits, L) = (128, 5, 4), and an H100 (227 KiB) has room for all of them (computed from the sizes, not measured).
   The backward has been run on an L4 only; the forward has also run on an A10G, an L40S, an A100 and an H100 in the source repository.
@@ -47,12 +53,13 @@ With the bucket probabilities pQ_i, pK_j ∈ R^S of `race_common.soft_hash_probs
 | 128 | 5 | 66.5 / 78.6 | 95.8 / 107.9 | 133.0 / 137.1 | 170.2 / 166.4 |
 
 So on a 99 KiB GPU training does not run for (D, Kbits, L) = (64, 5, 4), (128, 4, 4) or (128, 5, L ≥ 2); `race_causal_global` raises a ValueError naming the shape.
+Inference still runs for (64, 5, 4), (128, 4, 4) and (128, 5, 2); the forward of (128, 5, 3) and (128, 5, 4) does not fit either.
 The nanochat shape (D = 128, Kbits = 3, L = 3) needs 82.6 KiB.
 
 ## Tests
 
-`python scaling/test_fast_global.py` (exit 0 iff all checks pass) checks the forward and the gradients against `race_causal_global_ref` in fp64, that the kernels' bucket probabilities equal `soft_hash_probs` on the same planes (so the only difference from `RaceCausalFn` is the normalization), determinism, `RaceCausalFast` with M = 2, the shape errors, and a tiny nanochat GPT trained with `race_backend = "global_fast"` against the same model on the reference.
-On an L4 (torch 2.11, CUDA 12.8): 119 passed, 0 failed, in about 25 s after the build.
+`python scaling/test_fast_global.py` (exit 0 iff all checks pass) checks the forward and the gradients against `race_causal_global_ref` in fp64, that the kernels' bucket probabilities equal `soft_hash_probs` on the same planes (so the only difference from `RaceCausalFn` is the normalization), the L scale, no-grad calls on the tensor-core forward, `torch.compile` with `fullgraph=True`, determinism, `RaceCausalFast` with M = 2, the shape errors, and a tiny nanochat GPT trained with `race_backend = "global_fast"` against the same model on the reference.
+On an L4 (torch 2.11, CUDA 12.8): 136 passed, 0 failed.
 
 ## Speed (NVIDIA L4)
 
@@ -71,4 +78,7 @@ The two columns compute different normalizations (above), so these are timings o
 | same, T = 2^20 | 344.7 ms | out of memory (24 GB) | - |
 
 Peak memory at D = 64, T = 2^19: 4.2 GB (this) against 13.8 GB.
+
+With global normalization this is normalized causal linear attention with an S-dimensional positive feature map, so a short chunked PyTorch version of the same formula reaches about the same training speed under `torch.compile` (measured on an H200).
+The kernels' advantages are memory (4.2 against 24 GiB at T = 2^20), bitwise determinism and latency at small batch.
 Full tables and the method: `benchmarks/l4_causal_backward.md` in the source repository.

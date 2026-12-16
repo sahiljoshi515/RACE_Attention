@@ -2,7 +2,8 @@
 
 Ground truth is race_causal_fast.race_causal_global_ref in fp64 on the same
 bf16-rounded Q, K, V the kernels read (autograd through it gives the fp64
-gradients). Checked:
+gradients); race_causal_global scales V by L before its bf16 cast, so the
+kernels read bf16(L * V). Checked:
   * forward out and dQ, dK, dV across D in {64, 128}, several (L, Kbits)
     including the nanochat shape (D = 128, L = 3, Kbits = 3), T from 1 to
     several tiles, B*H > 1;
@@ -10,6 +11,10 @@ gradients). Checked:
     the same planes, and the kernels' output equals the global normalization
     computed from soft_hash_probs's own probabilities, so the only difference
     from RaceCausalFn is the normalization;
+  * the output scale (L by default, scale=1 is the unscaled formula);
+  * no-grad calls: they use the tensor-core forward, match the training
+    forward, and run for a shape whose backward does not fit the GPU;
+  * torch.compile with fullgraph=True (no graph break) for forward + backward;
   * determinism (bitwise), RaceCausalFast with M > 1, the shape errors;
   * a tiny nanochat GPT with race_backend = "global_fast" trains, its
     gradients match the same model on the plain PyTorch reference, and so does
@@ -77,11 +82,12 @@ def make_inputs(B, H, T, D, seed):
 
 
 def ref_fwd_bwd(Q, K, V, dO, planes_T, protos_T, L, Kbits):
-    """fp64 output and dQ, dK, dV of the reference on the same bf16 values."""
-    q, k, v = (x.double().requires_grad_(True) for x in (Q, K, V))
+    """fp64 output and dQ, dK, dV of the reference on the values the kernels read (V scaled by L)."""
+    VL = (V.float() * L).to(torch.bfloat16)
+    q, k, v = (x.double().requires_grad_(True) for x in (Q, K, VL))
     out = race_causal_global_ref(q, k, v, planes_T.double(), protos_T.double(), L, Kbits)
     out.backward(dO.double())
-    return out.detach(), q.grad, k.grad, v.grad
+    return out.detach(), q.grad, k.grad, L * v.grad
 
 
 def fast_fwd_bwd(Q, K, V, dO, planes_T, L, Kbits):
@@ -138,7 +144,7 @@ def run_bridge(D, L, Kbits, T=300, seed=5):
     den = torch.einsum("nts,nts->nt", probsQ.double(), A)
     global_from_theirs = (num / den.unsqueeze(-1)).view(1, 2, T, D)
     out = race_causal_global(Q, K, V, planes_T, L, Kbits)
-    check_close("kernel out == global(soft_hash_probs)", out, global_from_theirs, FWD_TOL)
+    check_close("kernel out == L * global(soft_hash_probs)", out, L * global_from_theirs, FWD_TOL)
     ref = race_causal_global_ref(Q.double(), K.double(), V.double(), planes_T.double(), protos_T.double(), L, Kbits)
     check_close("reference == global(soft_hash_probs)", ref, global_from_theirs, 1e-5)
 
@@ -162,13 +168,73 @@ def run_module(D=64, L=2, Kbits=3, T=200):
         out = m(q, k, v)
         out.backward(dO.float())
         q64, k64, v64 = (x.double().requires_grad_(True) for x in (Q, K, V))
-        ref = race_causal_global_ref(q64, k64, v64, m.planes_T.double(), m.protos_T.double(), L, Kbits, M, share)
+        ref = L * race_causal_global_ref(q64, k64, v64, m.planes_T.double(), m.protos_T.double(), L, Kbits, M, share)
         ref.backward(dO.double())
         check(f"M={M} output dtype follows the input", out.dtype == torch.float32, str(out.dtype))
         check_close(f"M={M} module out", out, ref, FWD_TOL)
         check_close(f"M={M} module gradQ", q.grad, q64.grad, GRAD_TOL)
         check_close(f"M={M} module gradK", k.grad, k64.grad, GRAD_TOL)
         check_close(f"M={M} module gradV", v.grad, v64.grad, GRAD_TOL)
+
+
+def run_scale_and_inference(T=700, seed=21):
+    """The L scale, and no-grad calls on the tensor-core forward (v2b) with no backward check."""
+    ext = load_fast_ext()
+    for D, L, Kbits in ((128, 3, 3), (64, 4, 4)):
+        LINES.append(f"--- scale and no-grad D={D} L={L} Kbits={Kbits} B=2 H=3 T={T} ---")
+        planes_T, protos_T = build_planes_protos(D, Kbits, L, 1, device=DEV, seed=seed)
+        Q, K, V, dO = make_inputs(2, 3, T, D, seed)
+        ref = race_causal_global_ref(Q.double(), K.double(), V.double(), planes_T.double(), protos_T.double(), L, Kbits)
+        check_close("scale=1 out == unscaled formula", race_causal_global(Q, K, V, planes_T, L, Kbits, scale=1),
+                    ref, FWD_TOL)
+        train_out = fast_fwd_bwd(Q, K, V, dO, planes_T, L, Kbits)[0]
+        with torch.no_grad():
+            q, k, v = (x.clone().requires_grad_(True) for x in (Q, K, V))
+            out = race_causal_global(q, k, v, planes_T, L, Kbits)
+        check("no_grad output has no grad_fn", out.grad_fn is None, "")
+        tc = ext.forward(Q, K, (V.float() * L).to(torch.bfloat16), race_causal_fast.planes_to_W(planes_T, L, Kbits),
+                         torch.tensor([1.0 / math.sqrt(D)]), tensor_cores=True)
+        check("no_grad out == tensor-core forward on L * V", torch.equal(out, tc), "bitwise")
+        check_close("no_grad out vs fp64 reference * L", out, L * ref, FWD_TOL)
+        check_close("no_grad out vs training forward", out, train_out, FWD_TOL)
+
+    # A shape whose backward does not fit this GPU but whose forward does: inference runs, training raises.
+    D, L, Kbits = 64, 4, 5
+    if ext.fits_on_device(D, Kbits, L, False) and not ext.backward_fits_on_device(D, Kbits, L):
+        LINES.append(f"--- no-grad with a backward that does not fit: D={D} L={L} Kbits={Kbits} ---")
+        planes_T, protos_T = build_planes_protos(D, Kbits, L, 1, device=DEV, seed=seed)
+        Q, K, V, _ = make_inputs(1, 2, 300, D, seed)
+        with torch.no_grad():
+            out = race_causal_global(Q, K, V, planes_T, L, Kbits)
+        ref = race_causal_global_ref(Q.double(), K.double(), V.double(), planes_T.double(), protos_T.double(), L, Kbits)
+        check_close("no_grad out vs fp64 reference * L", out, L * ref, FWD_TOL)
+        try:
+            race_causal_global(Q.clone().requires_grad_(True), K, V, planes_T, L, Kbits)
+            check("training call rejected", False, "no error raised")
+        except ValueError as e:
+            check("training call rejected", True, str(e)[:60] + "...")
+    else:
+        LINES.append(f"  [SKIP] no-grad with a backward that does not fit: (64, 5, 4) fits this GPU's backward")
+
+
+def run_compile(D=128, L=3, Kbits=3, T=512):
+    """torch.compile(fullgraph=True) traces the op without a graph break, and matches eager."""
+    LINES.append(f"--- torch.compile fullgraph D={D} L={L} Kbits={Kbits} B=2 H=3 T={T} ---")
+    m = RaceCausalFast(D, Kbits, L, 1, device=DEV, seed=4)
+    Q, K, V, dO = make_inputs(2, 3, T, D, 13)
+    results = []
+    for fn in (m, torch.compile(m, fullgraph=True)):
+        q, k, v = (x.clone().requires_grad_(True) for x in (Q, K, V))
+        out = fn(q, k, v)
+        out.backward(dO)
+        with torch.no_grad():
+            out_ng = fn(Q, K, V)
+        results.append((out.detach(), q.grad, k.grad, v.grad, out_ng))
+    eager, compiled = results
+    for name, a, b, tol in zip(("out", "gradQ", "gradK", "gradV", "no_grad out"), compiled, eager,
+                               (FWD_TOL, GRAD_TOL, GRAD_TOL, GRAD_TOL, FWD_TOL)):
+        check_close(f"compiled {name} vs eager", a, b, tol)
+    torch._dynamo.reset()
 
 
 def run_errors():
@@ -216,13 +282,19 @@ def _train(model, steps, lr_scale=1.0):
 
 
 class _UseReference:
-    """Swaps race_causal_global for the plain PyTorch formula in fp32 (cast to the model's dtype)."""
+    """Swaps race_causal_global for the plain PyTorch formula in fp32 (cast to the model's dtype).
+
+    Like race_causal_global it scales V by L before the bf16 cast, so both see
+    the same rounded values: the trained model's q and k gradients react to
+    that one rounding by up to 3%, which would hide the comparison.
+    """
 
     def __enter__(self):
         self.original = race_causal_fast.race_causal_global
 
-        def reference(Q, K, V, planes_T, L, Kbits, M=1, share_planes=True):
+        def reference(Q, K, V, planes_T, L, Kbits, M=1, share_planes=True, scale=None):
             protos_T = build_planes_protos(Q.shape[-1], Kbits, L, M, device=Q.device)[1]
+            V = (V.float() * (L if scale is None else scale)).to(torch.bfloat16)
             return race_causal_global_ref(Q.float(), K.float(), V.float(), planes_T, protos_T, L, Kbits,
                                           M, share_planes).to(Q.dtype)
 
@@ -239,16 +311,17 @@ def run_gpt():
     2. Gradient check inside the model: after 15 such steps (so c_proj is no
        longer 0 and gradients flow through attention), every attention weight's
        gradient with the kernels matches the gradient with the reference formula
-       to 2^-7 in relative norm (bf16 activations; measured about 4e-3).
+       to 2^-7 in relative norm (bf16 activations; measured up to 2.8e-3).
     3. Loss curves: both backends start from the same weights and batch and the
        first losses agree to the bf16 rounding of the attention output, but
        training a tiny model to memorize one batch magnifies any difference
        step by step. At nanochat's learning rates the curves separate after
        about 8 steps (measured up to 25%, with a one-step spike in one run), so
-       that comparison tests the optimizer, not the kernels. At 1/4 of the
-       learning rates the curves agree to about 3e-4 for 20 steps (measured
-       2.5e-4) and then separate the same way (about 11% by step 40); the check
-       is a 1% bound over the first 20 steps, and the 40-step gap is printed.
+       that comparison tests the optimizer, not the kernels. With the output
+       scaled by L they separate after about 13 steps at 1/4 of the learning
+       rates; at 1/8 they agree to about 1e-4 for 20 steps (measured 9e-5) and
+       then separate the same way (about 10% by step 40); the check is a 1%
+       bound over the first 20 steps, and the 40-step gap is printed.
     """
     LINES.append("--- nanochat GPT, race_backend = global_fast ---")
     chat_dir = os.path.join(os.path.dirname(_HERE), "chat")
@@ -291,12 +364,12 @@ def run_gpt():
         diff = ((grads[0][name] - grads[1][name]).norm() / grads[1][name].norm()).item()
         check(f"trained-model grad {name}", diff <= GRAD_TOL, f"rel norm diff {diff:.2e} (tol {GRAD_TOL:.1e})")
 
-    fast = _train(_tiny_gpt("global_fast", seed=0), 40, lr_scale=0.25)
+    fast = _train(_tiny_gpt("global_fast", seed=0), 40, lr_scale=0.125)
     with _UseReference():
-        ref = _train(_tiny_gpt("global_fast", seed=0), 40, lr_scale=0.25)
+        ref = _train(_tiny_gpt("global_fast", seed=0), 40, lr_scale=0.125)
     gaps = [abs(a - b) / b for a, b in zip(fast, ref)]
-    LINES.append("  loss fast (lr / 4): " + " ".join(f"{x:.3f}" for x in fast[::5] + fast[-1:]))
-    LINES.append("  loss ref  (lr / 4): " + " ".join(f"{x:.3f}" for x in ref[::5] + ref[-1:]))
+    LINES.append("  loss fast (lr / 8): " + " ".join(f"{x:.3f}" for x in fast[::5] + fast[-1:]))
+    LINES.append("  loss ref  (lr / 8): " + " ".join(f"{x:.3f}" for x in ref[::5] + ref[-1:]))
     LINES.append(f"  max relative gap: first 20 steps {max(gaps[:20]):.2e}, all 40 steps {max(gaps):.2e}")
     check("loss curve within 1% of the reference (20 steps)", max(gaps[:20]) <= 0.01, f"{max(gaps[:20]):.2e}")
 
@@ -312,6 +385,8 @@ def main():
         run_bridge(D, L, Kbits)
     run_determinism()
     run_module()
+    run_scale_and_inference()
+    run_compile()
     run_errors()
     run_gpt()
     print("\n".join(LINES))
