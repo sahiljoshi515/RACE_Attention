@@ -19,7 +19,7 @@ With the bucket probabilities pQ_i, pK_j ∈ R^S of `race_common.soft_hash_probs
 - A_i = ∑_{j≤i} pK_j and B_i = ∑_{j≤i} pK_j ⊗ v_j (prefix sums over all S = L·2^Kbits buckets).
 - O_i = (pQ_i · B_i) / (pQ_i · A_i): one denominator over all buckets of all tables, and no eps.
 - `RaceCausalFn` computes O_i = ∑_s pQ_i[s] · B_i[s] / (A_i[s] + eps) instead, a different function.
-  Each table's probabilities sum to 1, so that output is about L times the global one, and `race_causal_global` multiplies the output by L by default (`scale`, `GPTConfig.race_global_scale`; V is scaled in fp32 before its bf16 cast, since the output is linear in V).
+  Each table's probabilities sum to 1, so that output is about L times the global one, and `race_causal_global` multiplies the output by L by default (`scale`, `GPTConfig.race_global_scale`; V is scaled, not the bf16 output, since the output is linear in V).
   With the factor, a d12 nanochat run tracks the per-bucket path's val loss, and the released d24 checkpoints run on this backend at +0.2% val loss (both measured on an H200); `scale=1` gives the unscaled formula.
 - The backward is the exact gradient of the formula above (`BACKWARD_DERIVATION.md`); W (the planes) and the temperature get no gradient, as in the existing path.
 - Hashing happens inside the kernels from bf16 Q and K; the [N, T, S] probabilities are never written to memory.
@@ -79,6 +79,6 @@ The two columns compute different normalizations (above), so these are timings o
 
 Peak memory at D = 64, T = 2^19: 4.2 GB (this) against 13.8 GB.
 
-With global normalization this is normalized causal linear attention with an S-dimensional positive feature map, so a short chunked PyTorch version of the same formula reaches about the same training speed under `torch.compile` (measured on an H200).
-The kernels' advantages are memory (4.2 against 24 GiB at T = 2^20), bitwise determinism and latency at small batch.
+With global normalization this is normalized causal linear attention with an S-dimensional positive feature map, so a short chunked PyTorch version of the same formula is the natural comparison.
+Under `torch.compile` on an H200, a d12 nanochat trains at 448K tok/s on the kernels against 340K on that version, with peak memory of 16.0 against 32.3 GiB; the kernels are also bitwise deterministic and faster at small batch.
 Full tables and the method: `benchmarks/l4_causal_backward.md` in the source repository.

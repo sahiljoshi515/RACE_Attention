@@ -152,7 +152,7 @@ def _backward_op(grad_out: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: to
     dq, dk, dv, _ = load_fast_ext().backward(grad_out, q, k, v, W, torch.tensor([beta]), workspace, tile,
                                              key_side=key_side)
     if not key_side:
-        dk = dv = q.new_empty(0)
+        dk, dv = q.new_empty(0), q.new_empty(0)
     return dq, dk, dv
 
 
@@ -208,10 +208,11 @@ def race_causal_global(Q, K, V, planes_T, L, Kbits, M=1, share_planes=True, scal
     if scale is None:
         scale = L
     training = torch.is_grad_enabled() and any(x.requires_grad for x in (Q, K, V))
-    # The output is linear in V, so V is scaled (in fp32, before the one bf16
-    # cast) rather than the bf16 output, which would round a second time.
+    # The output is linear in V, so V is scaled rather than the bf16 output, which
+    # would round a second time. A bf16 V is multiplied in fp32 and rounded once,
+    # so no fp32 copy of V is made.
     if scale != 1:
-        V = V.float() * scale
+        V = V * scale
     q, k, v = (x.to(torch.bfloat16).contiguous() for x in (Q, K, V))
     beta = 1.0 / math.sqrt(D)
 
