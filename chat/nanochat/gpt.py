@@ -50,6 +50,11 @@ class GPTConfig:
     race_k: int = 3
     race_m: int = 1
     race_eps: float = 1e-6
+    # "per_bucket": RaceCausalFn (per-bucket normalization; the released checkpoints were trained with it).
+    # "global_fast": global normalization on kernels/gpu/fast (scaling/race_causal_fast.py), for new training runs.
+    race_backend: str = "per_bucket"
+    # global_fast output scale; None = race_l, which keeps it on the per-bucket path's scale.
+    race_global_scale: float | None = None
 
 
 def norm(x):
@@ -99,6 +104,13 @@ class CausalSelfAttention(nn.Module):
         self.race_M = config.race_m
         self.race_eps = config.race_eps
         self.race_share_planes = True
+        self.race_backend = config.race_backend
+        self.race_global_scale = config.race_global_scale
+        if self.race_backend == "global_fast":
+            from race_causal_fast import check_supported
+            check_supported(self.head_dim, self.race_K, self.race_L)
+        elif self.race_backend != "per_bucket":
+            raise ValueError(f"race_backend must be 'per_bucket' or 'global_fast', got {self.race_backend!r}")
         race_R = 1 << self.race_K
         # Persistent buffers (deterministic from seed=layer_idx, round-trip in checkpoints). Created
         # EMPTY here (torch.empty needs no generator -> safe under the meta-device __init__ context);
@@ -130,7 +142,13 @@ class CausalSelfAttention(nn.Module):
 
         # RACE causal attention (global; window_size is ignored — RACE has no sliding window).
         # The fused kernel is fp32-only and expects [B,H,T,D]; causality is built into the prefix scan.
-        if kv_cache is None:
+        if kv_cache is None and self.race_backend == "global_fast":
+            from race_causal_fast import race_causal_global
+            y = race_causal_global(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), self.planes_T,
+                                   self.race_L, self.race_K, self.race_M, self.race_share_planes,
+                                   self.race_global_scale)
+            y = y.transpose(1, 2).to(q.dtype)  # back to (B, T, H, D)
+        elif kv_cache is None:
             qf = q.transpose(1, 2).contiguous().float()  # (B, H, T, D)
             kf = k.transpose(1, 2).contiguous().float()
             vf = v.transpose(1, 2).contiguous().float()
